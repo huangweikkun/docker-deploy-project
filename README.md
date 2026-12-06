@@ -98,7 +98,7 @@ curl -fsSL -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
 | 接口 | 说明 |
 |-|-|
 | `GET /health` | 返回 200 与 `{"status":"ok"}` |
-| `POST /v1/runs` | 接收 `input`、`tenant`，异步执行，返回 202 与 `run_id`、`status`、`output` |
+| `POST /v1/runs` | 接收 `input`、`tenant`。默认异步执行，返回 202 与 `run_id`、`status`、`output`；加 `?wait=true` 或 `{"sync": true}` 为同步执行，等终态后返回 200（`completed` + 最终回答）或 500（`failed` + `error`） |
 | `GET /v1/runs/{run_id}` | 查询状态与结果，终态为 `completed` / `failed` |
 | `GET /v1/runs/{run_id}/events` | SSE 事件流（可选实现），含 `status`、`text_delta`、`done` |
 | `GET /metrics` | Prometheus 文本格式指标 |
@@ -110,6 +110,11 @@ curl -fsS http://127.0.0.1:8080/v1/runs \
 
 curl -fsS http://127.0.0.1:8080/v1/runs/<run_id>
 curl -N http://127.0.0.1:8080/v1/runs/<run_id>/events
+
+# 同步执行：等待终态，成功返回 200 与 completed + 最终回答，失败返回 500 与 error
+curl -fsS 'http://127.0.0.1:8080/v1/runs?wait=true' \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"用一句话说明什么是幂等","tenant":"demo"}'
 ```
 
 运行数据通过 `agent_data:/app/data` 卷持久化到 `runs.jsonl`，容器重建后仍可查询历史运行。
@@ -171,18 +176,25 @@ curl -fsS http://127.0.0.1:8080/v1/runs \
 
 # 轮询终态；随后再次查询上面两条 PromQL，两个计数应各增加 1
 curl -fsS http://127.0.0.1:8080/v1/runs/<run_id>
+
+# 同步执行（可选）：一次请求直接拿到 completed 与最终回答
+curl -fsS 'http://127.0.0.1:8080/v1/runs?wait=true' \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"用一句话说明什么是幂等","tenant":"demo"}'
 ```
 
-### 7.1 本次实际结果（2026-12-05）
+### 7.1 本次实际结果（2026-12-06，含同步模式）
 
 | 验收项 | 实际结果 |
 |-|-|
 | 四容器健康状态 | `gateway`、`agent`、`prometheus`、`grafana` 全部 `healthy` |
 | 四个宿主机端点 | 4000 / 8080 / 9090 / 8765 四个探针均返回 HTTP 200，Grafana `database=ok` |
 | Prometheus targets | `gateway`、`agent`、`prometheus` 三个任务全部 `UP` |
-| Agent 运行 | `run_id=e96400c5-d480-4000-9b50-c6031f319ce4`，终态 `completed`，`duration_ms=533`，`output` 非空 |
-| 指标前后值 | 网关 Agent 请求 `1 → 2`，Agent 运行数 `1 → 2` |
-| Grafana 看板 | Gateway Requests `2`、Gateway Tokens `109`、Agent Runs `2`、Duration P95 `975 ms` |
+| Agent 同步运行 | `POST /v1/runs?wait=true` 返回 HTTP 200，`status=completed`，`duration_ms=418`，`output` 非空 |
+| Agent 异步运行 | `POST /v1/runs` 返回 HTTP 202，`run_id=f95c47e6-c433-44b6-bb9f-f329269d482c`；轮询终态 `completed`，`duration_ms=457`，`output` 非空 |
+| 指标前后值 | 网关 Agent 请求 `6 → 7 → 8`，Agent 运行数 `3 → 4 → 5`（同步、异步各 +1） |
+| 同步失败与超时 | 网关凭据错误 → HTTP 500 + `status=failed` + 网关 401 错误；`RUN_TIMEOUT_MS=1` → HTTP 500 + `status=failed` + `Request timed out.` |
+| Grafana 看板 | Gateway Requests `8`、Gateway Tokens `387`、Agent Runs `5`、Duration P95 `875 ms` |
 | 重建复验 | `docker compose down` 后 `up -d --build`，四容器约 9 秒内恢复健康、targets 全部 UP、历史运行仍可查询 |
 
 > 注意：容器重启后 LiteLLM 与 Agent 的进程内计数会归零，且 Prometheus 的 5 分钟 lookback 会在重启后短暂返回重启前的旧样本；取基线前请等 5 分钟，或用 `user_agent=~"pi.*"` 只统计 Agent 发起的网关请求（手工 curl 直连网关也会计入不带过滤的总数）。
@@ -193,11 +205,20 @@ curl -fsS http://127.0.0.1:8080/v1/runs/<run_id>
 
 ## 8. 工程优化
 
-1. **多阶段构建 + 依赖缓存**：`agent/Dockerfile` 先复制 `package.json` / `package-lock.json` 执行 `npm ci`，再复制源码编译；改动源码不会重复安装依赖。
-2. **镜像瘦身**：构建阶段执行 `npm prune --omit=dev`，运行阶段只复制生产依赖与 `dist`，Agent 镜像约 70.9 MiB。
-3. **非 root 运行**：运行阶段 `USER node`（uid 1000），容器内 `id` 验证为 `uid=1000(node)`。
-4. **构建上下文裁剪**：`agent/.dockerignore` 排除 `node_modules`、`dist`、`.env`、`data`，避免宿主机依赖和密钥进入镜像。
-5. **运行数据持久化**：`agent_data` 卷挂载 `/app/data`，`runs.jsonl` 支持重建后查询历史运行。
+要求至少完成一项，本项目完成 5 项，改动位置与实测如下。
+
+1. **多阶段构建 + 依赖缓存**（`agent/Dockerfile`）
+   - 第 2 行 `FROM node:22-alpine AS build`（构建阶段）、第 13 行 `FROM node:22-alpine AS runtime`（运行阶段）
+   - 第 5-6 行先复制 `package.json` / `package-lock.json` 并执行 `npm ci`，第 8-10 行再复制 `tsconfig.json`、`src` 并编译；只改源码不会重装依赖（再次构建实测 `#7 CACHED` ～ `#11 CACHED`）
+   - 第 19-21 行仅从构建阶段复制 `package.json`、`node_modules`、`dist`
+2. **镜像瘦身**（`agent/Dockerfile` 第 10、19-21 行）
+   - 第 10 行 `npm prune --omit=dev` 去掉 `typescript`、`@types/node` 等开发依赖；运行阶段只保留生产依赖与 `dist`（容器 `/app` 仅 `data`、`dist`、`node_modules`、`package.json`，`node_modules` 共 52 个包）
+   - 实测对比：单阶段、不裁剪开发依赖的对照构建 `docker image inspect` Size = 97,295,706 字节（`docker images` 显示 426 MB）；当前镜像 Size = 74,293,728 字节（约 70.9 MiB，`docker images` 显示 357 MB），压缩后减少约 23 MB（-23.6%）
+3. **非 root 运行**（`agent/Dockerfile` 第 19-21、23、25 行）
+   - 产物以 `--chown=node:node` 复制，第 23 行 `chown node:node /app/data`，第 25 行 `USER node`
+   - 容器内实测 `id` = `uid=1000(node) gid=1000(node) groups=1000(node)`
+4. **构建上下文裁剪**（`agent/.dockerignore` 第 1-9 行）：排除 `node_modules`、`dist`、`.env`、`.env.*`、`data`、`.git`，宿主机依赖与密钥不进入镜像
+5. **运行数据持久化**（`docker-compose.yml` 第 37、107 行）：`agent_data` 卷挂载 `/app/data`，`runs.jsonl` 支持容器重建后查询历史运行
 
 ## 9. 安全与脱敏
 

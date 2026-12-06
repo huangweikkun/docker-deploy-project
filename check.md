@@ -91,7 +91,7 @@ agent_run_duration_ms_count{tenant="demo"} 1
 
 ![首次验收 Grafana 看板](docs/screenshots/grafana-dashboard.png)
 
-> 注：该截图已在第 8 节复核时重新截取，图片中的数值（`2 / 109 / 2`）是复核时的最新状态；本节文字记录的是首次验收当时的实测值。
+> 注：该截图已在第 8.2 节复核时重新截取，图片中的数值（`8 / 387 / 5`）是最新状态；本节文字记录的是首次验收当时的实测值。
 
 ## 6. down 后重建复验
 
@@ -139,7 +139,7 @@ docker compose up -d --build
 
 四个面板数值：Gateway Requests = 4、Gateway Tokens = 226、Agent Runs = 4、Duration P95 曲线约 967 ms。
 
-> 注：该截图同样在第 8 节复核时重新截取，图片中的数值为 `2 / 109 / 2`；本节文字记录的是此前重建复验当时的实测值。
+> 注：该截图同样在第 8.2 节复核时重新截取，图片中的数值为 `8 / 387 / 5`；本节文字记录的是此前重建复验当时的实测值。
 
 ## 7. Dockerfile、构建上下文与凭据检查（脱敏结论）
 
@@ -175,13 +175,36 @@ docker compose up -d --build
 | 凭据隔离 | gateway：`DEEPSEEK_API_KEY` + `LITELLM_MASTER_KEY`；agent：仅 `GATEWAY_API_KEY`；prometheus：仅 `LITELLM_MASTER_KEY`；grafana：无 |
 | Agent 运行环境 | `uid=1000(node)`、Node `v22.23.5`、镜像 `74,293,533` 字节、容器 `/app` 仅 `data` `dist` `node_modules` `package.json` |
 
-截图：`docs/screenshots/grafana-dashboard-rebuilt.png`（Gateway Requests `2`、Gateway Tokens `109`、Agent Runs `2`，P95 曲线有数据）。
+截图：`docs/screenshots/grafana-dashboard-rebuilt.png`（截取时为 Gateway Requests `2`、Gateway Tokens `109`、Agent Runs `2`，P95 曲线有数据；该文件已在第 8.2 节重新截取，最新数值为 `8 / 387 / 5`）。
 
 ### 8.1 复核中发现并处理的问题
 
 1. **Grafana 管理员密码在运行期被改过**，`admin` / `admin` 登录返回 401。已用 `docker compose exec -T grafana grafana cli admin reset-admin-password admin` 复位，`.env`、容器环境变量与实际登录密码重新一致。
 2. **重启后 Prometheus 5 分钟 lookback 会返回重启前的旧样本**：重建后立刻取基线读到 `9 / 6`（重启前数据），等待约 5 分钟后旧序列过期，基线回到真实值 `1 / 1`。因此取基线需等待 5 分钟或按 `user_agent` 过滤。
 3. **不带过滤的网关计数会包含手工 curl 直连请求**：本次复核期间手工调用了 3 次 `/v1/chat/completions`，使 `sum(litellm_proxy_total_requests_metric_total{route="/v1/chat/completions"})` 短暂为 `4`；改用 `user_agent=~"pi.*"` 后只统计 Agent 发起的请求，前后才稳定为 `1 → 2`。
+
+### 8.2 同步模式验收（2026-12-06）
+
+在 `POST /v1/runs` 上增加同步开关：查询参数 `?wait=true`（或 `wait=1`）或请求体 `{"sync": true}`。同步模式复用同一套运行与指标逻辑，只是等待终态后再响应：成功返回 HTTP 200 与 `completed` + 最终回答，失败返回 HTTP 500 与 `failed` + `error`。
+
+| 场景 | 请求 | 实际结果 |
+|-|-|-|
+| 同步成功 | `POST /v1/runs?wait=true` | HTTP 200，`status=completed`，`duration_ms=418`，`output="幂等是指同一个操作执行一次和执行多次对系统状态产生的影响相同。"` |
+| 同步成功（请求体开关） | `POST /v1/runs` + `{"sync": true}` | HTTP 200，`status=completed`，`duration_ms=334`，`output` 非空 |
+| 异步未受影响 | `POST /v1/runs` | HTTP 202，`{"run_id":"2d9fbef5-c922-44cd-a0c3-202caf6bd966","status":"queued","output":""}` |
+| 同步失败（网关鉴权） | 临时容器 `GATEWAY_API_KEY=wrong-key` + `?wait=true` | HTTP 500，`status=failed`，`error` 为网关 401 `Authentication Error`，`duration_ms=64` |
+| 同步超时 | 临时容器 `RUN_TIMEOUT_MS=1` + `?wait=true` | HTTP 500，`status=failed`，`error="Request timed out."`，`duration_ms=57` |
+
+失败与超时场景使用一次性容器（`--network pi-agent-stack_default`，端口 8098/8099，`--rm`）验证，未改动主栈配置。
+
+受控指标对比（同步 + 异步各一次）：
+
+| 指标（PromQL） | 基线 | 同步后 | 异步后 |
+|-|-|-|-|
+| `sum(litellm_proxy_total_requests_metric_total{route="/v1/chat/completions",user_agent=~"pi.*"})` | 6 | 7 | 8 |
+| `sum(agent_runs_total)` | 3 | 4 | 5 |
+
+补充：`sum(litellm_total_tokens_metric_total)=387`，`histogram_quantile(0.95, sum(agent_run_duration_ms_bucket) by (le))=875 ms`。两张看板截图已重新截取，当前数值为 `8 / 387 / 5`。
 
 ## 9. 提交清单对照
 

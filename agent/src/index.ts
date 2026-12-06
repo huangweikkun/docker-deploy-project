@@ -1,4 +1,4 @@
-// HTTP 服务：/health、/v1/runs（异步）、/v1/runs/{id}、SSE 事件流、/metrics。
+// HTTP 服务：/health、/v1/runs（异步 202，同步 ?wait=true）、/v1/runs/{id}、SSE 事件流、/metrics。
 import { randomUUID } from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 
@@ -118,7 +118,11 @@ async function handleCreateRun(
     return;
   }
 
-  const payload = (body ?? {}) as { input?: unknown; tenant?: unknown };
+  const payload = (body ?? {}) as {
+    input?: unknown;
+    tenant?: unknown;
+    sync?: unknown;
+  };
   if (typeof payload.input !== "string" || payload.input.trim() === "") {
     sendJson(res, 400, { error: "input must be a non-empty string" });
     return;
@@ -127,6 +131,14 @@ async function handleCreateRun(
     typeof payload.tenant === "string" && payload.tenant.trim() !== ""
       ? payload.tenant.trim()
       : "default";
+
+  // 同步开关：查询参数 ?wait=true 或请求体 {"sync": true}。
+  const waitParam = new URL(
+    req.url ?? "/",
+    "http://agent.local",
+  ).searchParams.get("wait");
+  const sync =
+    payload.sync === true || waitParam === "true" || waitParam === "1";
 
   const now = new Date().toISOString();
   const record: RunRecord = {
@@ -144,7 +156,15 @@ async function handleCreateRun(
     data: { status: "queued" },
   });
 
-  // 先返回 202，再异步执行，调用方通过查询接口跟踪终态。
+  // 同步模式：等终态后直接返回结果，成功 200，失败 500。
+  if (sync) {
+    await startRun(record);
+    const final = runStore.get(record.run_id) ?? record;
+    sendJson(res, final.status === "completed" ? 200 : 500, final);
+    return;
+  }
+
+  // 异步模式：先返回 202，再后台执行，调用方通过查询接口跟踪终态。
   sendJson(res, 202, {
     run_id: record.run_id,
     status: record.status,
