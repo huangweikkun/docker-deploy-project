@@ -1,0 +1,24 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  # 网关指标需要 Bearer token，token 由容器启动时从环境变量写入受限权限文件。
+  - job_name: gateway
+    scrape_interval: 15s
+    # LiteLLM 的 /metrics 会 307 到 /metrics/，直接使用带斜杠的路径避免重定向。
+    metrics_path: /metrics/
+    bearer_token_file: /tmp/prometheus-gateway-token
+    static_configs:
+      - targets: ["gateway:4000"]
+
+  - job_name: agent
+    scrape_interval: 15s
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["agent:8080"]
+
+  - job_name: prometheus
+    scrape_interval: 15s
+    static_configs:
+      - targets: ["localhost:9090"]

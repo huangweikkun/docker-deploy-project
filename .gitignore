@@ -1,0 +1,17 @@
+# 真实密钥与运行数据
+.env
+.env.*
+!.env.example
+data/
+
+# Agent 依赖与构建产物
+agent/node_modules/
+agent/dist/
+*.log
+npm-debug.log*
+
+# 运行数据
+*.tsbuildinfo
+
+# macOS
+.DS_Store
